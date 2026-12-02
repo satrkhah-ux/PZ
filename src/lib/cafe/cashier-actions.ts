@@ -5,6 +5,7 @@ import { createSupabaseServerClient } from "@/lib/supabase/server";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type { Database, Json } from "@/lib/types";
 import { requireStaff } from "./auth";
+import { ensureOrderDebit } from "./debt-actions";
 import { loyaltyConfig } from "./config";
 import { orderCode } from "./order-code";
 import { businessDay } from "./time";
@@ -98,7 +99,7 @@ async function payOrder(
 }
 
 export type CheckoutResult =
-  | { ok: true; orderNumber: string; total: number; awarded: number }
+  | { ok: true; orderNumber: string; total: number; awarded: number; warning?: string }
   | { ok: false; error: string };
 
 /** Cashier: create an order and mark it paid in one step (pay at counter).
@@ -111,6 +112,8 @@ export async function cashierCheckout(input: {
   customerId?: string | null;
   table?: string | null;
   note?: string | null;
+  /** Name in «سجل الديون» to book this sale against instead of taking the money now. */
+  debtor?: string | null;
   /** Identity of the SALE, minted by the till before it ever calls.
    *
    *  Every sale carries one, online or offline, and that is what makes the
@@ -139,9 +142,25 @@ export async function cashierCheckout(input: {
   const paid = await payOrder(supabase, placed[0].order_id, input.discount ?? 0, input.customerId ?? null, input.extra ?? 0, input.extraNote ?? null);
   if (!paid.ok) return paid;
 
+  const day = businessDay();
+  const code = orderCode(placed[0].order_seq, day);
+  // The debit is written HERE, not by the till, so a request that lands after
+  // the till stopped waiting still books the debt with its own order. Safe to
+  // call on a replay: ensureOrderDebit is keyed on the order.
+  // The amount is the order's own subtotal − discount + extra (what payOrder
+  // recorded), never a figure the browser sent.
+  const debtor = input.debtor?.trim();
+  let warning: string | undefined;
+  if (debtor) {
+    const deb = await ensureOrderDebit({ customer_name: debtor, amount: paid.total, orderCode: code, businessDay: day });
+    // The order IS paid and the receipt must print, so this is a warning, not a
+    // failure: a second press would mint a new uid and book a second sale.
+    if (!deb.ok) warning = `الطلب ${code} مُسجّل، لكن تعذّر تسجيل الدَّين (${deb.error}). أضفه يدوياً من «سجل الديون»: ${debtor} — ${paid.total}.`;
+  }
+
   revalidatePath("/cashier");
   revalidatePath("/dashboard");
-  return { ok: true, orderNumber: orderCode(placed[0].order_seq, businessDay()), total: paid.total, awarded: paid.awarded };
+  return { ok: true, orderNumber: code, total: paid.total, awarded: paid.awarded, warning };
 }
 
 /** Accept & pay an existing pending self-order from the queue. */
@@ -178,6 +197,8 @@ export async function syncOfflineSale(sale: {
   extraNote?: string | null;
   table?: string | null;
   note?: string | null;
+  /** carried from the till so a held credit sale still reaches the ledger */
+  debtor?: string | null;
   /** what the paper receipt actually said — the customer already paid this */
   printedTotal?: number;
   /** ms epoch when the till rang it, so an outage crossing midnight still books
@@ -217,15 +238,26 @@ export async function syncOfflineSale(sale: {
   // belongs to the shift that rang it, and its code is derived from that day.
   const { data: ord } = await supabase
     .from("orders")
-    .select("business_day, status")
+    .select("business_day, status, subtotal, discount, extra")
     .eq("id", row.order_id)
     .maybeSingle();
   const day = ord?.business_day ?? businessDay();
   const code = orderCode(row.order_seq, day);
+  const debtor = sale.debtor?.trim();
 
   // `already` means an earlier attempt created it. It may still be unpaid if
   // that attempt died between the two steps, so settle it rather than assume.
-  if (row.already && ord?.status !== "pending") return { ok: true, orderNumber: code, already: true };
+  if (row.already && ord?.status !== "pending") {
+    // An earlier attempt may have paid the order and died before writing the
+    // debit. The till drops the sale on this ok, so the debt has to be made
+    // certain BEFORE that — from the order's own recorded figures.
+    if (debtor) {
+      const booked = Math.max(0, (ord?.subtotal ?? 0) - (ord?.discount ?? 0) + (ord?.extra ?? 0));
+      const deb = await ensureOrderDebit({ customer_name: debtor, amount: booked, orderCode: code, businessDay: day });
+      if (!deb.ok) return { ok: false, error: deb.error }; // stays queued, retries
+    }
+    return { ok: true, orderNumber: code, already: true };
+  }
 
   // place_order prices the lines from the LIVE menu at replay time. If a price
   // was edited during the outage, the order's subtotal no longer matches the
@@ -251,6 +283,13 @@ export async function syncOfflineSale(sale: {
 
   const paid = await payOrder(supabase, row.order_id, discount, null, extra, extraNote);
   if (!paid.ok) return paid;
+
+  // The sale stays in the till's queue until this returns ok, so a debit that
+  // fails here is retried rather than lost.
+  if (debtor) {
+    const deb = await ensureOrderDebit({ customer_name: debtor, amount: paid.total, orderCode: code, businessDay: day });
+    if (!deb.ok) return { ok: false, error: deb.error };
+  }
 
   revalidatePath("/cashier");
   revalidatePath("/dashboard");

@@ -65,7 +65,7 @@ function cartReducer(state: Cart, action: CartAction): Cart {
  *  customers does not watch the screen think. */
 const CHECKOUT_TIMEOUT_MS = 7000;
 
-export function CashierClient({ menu, tables }: { menu: MenuCategoryView[]; tables: string[] }) {
+export function CashierClient({ menu, debtors }: { menu: MenuCategoryView[]; debtors: string[] }) {
   const [activeCat, setActiveCat] = useState(menu[0]?.name_ar ?? "");
   const [cart, dispatch] = useReducer(cartReducer, {});
   const [discount, setDiscount] = useState(0);
@@ -86,12 +86,13 @@ export function CashierClient({ menu, tables }: { menu: MenuCategoryView[]; tabl
   const [queued, setQueued] = useState(0);
   const [syncing, setSyncing] = useState(false);
   const [lostSale, setLostSale] = useState(false);
-  const [success, setSuccess] = useState<{ orderNumber: string; awarded: number } | null>(null);
-  // cash opens the drawer; Qi-card payments happen on the Qi device — no drawer.
-  const [payMethod, setPayMethod] = useState<"cash" | "card">("cash");
-  // dine-in orders carry a table number → they show on the live tables screen
-  const [orderType, setOrderType] = useState<"takeaway" | "dinein">("takeaway");
-  const [tableNo, setTableNo] = useState("");
+  const [success, setSuccess] = useState<{ orderNumber: string; awarded: number; credit: boolean } | null>(null);
+  // A counter sale is either settled now — the drawer opens — or booked on a
+  // customer's tab in «سجل الديون». The خارجي/داخل المحل and نقدي/كي كارد
+  // toggles are gone: every till sale is takeaway, and the drawer opens unless
+  // the sale goes on the tab.
+  const [onCredit, setOnCredit] = useState(false);
+  const [debtName, setDebtName] = useState("");
   const [orderNote, setOrderNote] = useState("");
   // itemized surcharges for add-ons the customer requests (extra shot, syrup…)
   const [extras, setExtras] = useState<{ name: string; price: number }[]>([]);
@@ -198,6 +199,7 @@ export function CashierClient({ menu, tables }: { menu: MenuCategoryView[]; tabl
             extraNote: sale.extraNote,
             table: sale.table,
             note: sale.note,
+            debtor: sale.debtor ?? null,
             printedTotal: sale.total,
             rangAt: sale.at,
           });
@@ -236,8 +238,9 @@ export function CashierClient({ menu, tables }: { menu: MenuCategoryView[]; tabl
     // checkoutBusyRef is synchronous — `busy` state updates a tick later, so a
     // rapid double-tap would otherwise submit twice (double order + double drawer).
     if (!lines.length || checkoutBusyRef.current || busy) return;
-    if (orderType === "dinein" && !tableNo) {
-      setErr("اختر رقم الطاولة.");
+    const debtor = onCredit ? debtName.trim() : null;
+    if (onCredit && !debtor) {
+      setErr("اكتب اسم العميل لتسجيل الدَّين.");
       return;
     }
     checkoutBusyRef.current = true;
@@ -252,7 +255,7 @@ export function CashierClient({ menu, tables }: { menu: MenuCategoryView[]; tabl
       // a genuinely dead session is caught below and reported honestly.
       await ensureFreshSession();
       setSessionDead(false);
-      const table = orderType === "dinein" ? tableNo : null;
+      const table: string | null = null;
       const extraNote = extras.map((x) => `${x.name} (${formatIqdLabel(x.price)})`).join("، ") || null;
       const payload = lines.map((l) => ({ item_id: l.itemId, variant_id: l.variantId, flavor: l.flavor, qty: l.qty }));
       // The uid is minted HERE, before the first attempt, and the same one is
@@ -272,7 +275,7 @@ export function CashierClient({ menu, tables }: { menu: MenuCategoryView[]; tabl
           // after CHECKOUT_TIMEOUT_MS and hold the sale instead; if the request
           // lands late, its uid makes the replay a no-op.
           res = await Promise.race([
-            cashierCheckout({ lines: payload, discount: appliedDiscount, extra: extraTotal, extraNote, customerId: customer?.id ?? null, table, note: orderNote.trim() || null, clientUid: uid }),
+            cashierCheckout({ lines: payload, discount: appliedDiscount, extra: extraTotal, extraNote, customerId: customer?.id ?? null, table, note: orderNote.trim() || null, clientUid: uid, debtor }),
             new Promise<null>((resolve) => setTimeout(() => resolve(null), CHECKOUT_TIMEOUT_MS)),
           ]);
         } catch {
@@ -294,6 +297,7 @@ export function CashierClient({ menu, tables }: { menu: MenuCategoryView[]; tabl
           extraNote,
           table,
           note: orderNote.trim() || null,
+          debtor,
           total,
           tries: 0,
           lastError: null,
@@ -311,8 +315,8 @@ export function CashierClient({ menu, tables }: { menu: MenuCategoryView[]; tabl
           total,
           ...receiptStamp(),
         });
-        if (payMethod === "cash") kickDrawer();
-        setSuccess({ orderNumber: `م-${localNo}`, awarded: 0 });
+        if (!onCredit) kickDrawer();
+        setSuccess({ orderNumber: `م-${localNo}`, awarded: 0, credit: onCredit });
         dispatch({ type: "clear" });
         setCustomer(null);
         setDiscount(0);
@@ -321,6 +325,8 @@ export function CashierClient({ menu, tables }: { menu: MenuCategoryView[]; tabl
         setExtras([]);
         setExtraPrice(0);
         setOrderNote("");
+        setOnCredit(false);
+        setDebtName("");
         return;
       }
 
@@ -339,8 +345,11 @@ export function CashierClient({ menu, tables }: { menu: MenuCategoryView[]; tabl
         total,
         ...receiptStamp(),
       });
-      if (payMethod === "cash") kickDrawer();
-      setSuccess({ orderNumber: res.orderNumber, awarded: res.awarded });
+      if (!onCredit) kickDrawer();
+      // paid and printed, but the ledger entry did not land — say so loudly
+      // instead of letting the cashier believe the tab was updated.
+      if (res.warning) setErr(res.warning);
+      setSuccess({ orderNumber: res.orderNumber, awarded: res.awarded, credit: onCredit });
       dispatch({ type: "clear" });
       setCustomer(null);
       setDiscount(0);
@@ -348,10 +357,9 @@ export function CashierClient({ menu, tables }: { menu: MenuCategoryView[]; tabl
       setAdjust(null);
       setExtras([]);
       setSerialInput("");
-      setPayMethod("cash");
-      setOrderType("takeaway");
-      setTableNo("");
       setOrderNote("");
+      setOnCredit(false);
+      setDebtName("");
     } catch (e) {
       // Never swallow the cause: an expired session used to surface as a
       // misleading "check your internet", so the cashier retried forever.
@@ -624,60 +632,52 @@ export function CashierClient({ menu, tables }: { menu: MenuCategoryView[]; tabl
           </div>
         )}
 
-        {/* dine-in / takeaway */}
+        {/* settle now, or put it on a customer's tab in «سجل الديون» */}
         <div className="grid grid-cols-2 gap-1.5 rounded-xl bg-secondary/60 p-1.5">
           <button
             onClick={() => {
-              setOrderType("takeaway");
-              setTableNo("");
+              setOnCredit(false);
+              setDebtName("");
             }}
-            className={`rounded-lg px-3 py-2 text-sm font-semibold transition ${orderType === "takeaway" ? "bg-primary text-primary-foreground" : "hover:bg-background"}`}
+            className={`rounded-lg px-3 py-2 text-sm font-semibold transition ${!onCredit ? "bg-primary text-primary-foreground" : "hover:bg-background"}`}
           >
-            🥡 خارجي
+            💵 دفع الآن
           </button>
           <button
-            onClick={() => setOrderType("dinein")}
-            className={`rounded-lg px-3 py-2 text-sm font-semibold transition ${orderType === "dinein" ? "bg-primary text-primary-foreground" : "hover:bg-background"}`}
+            onClick={() => setOnCredit(true)}
+            className={`rounded-lg px-3 py-2 text-sm font-semibold transition ${onCredit ? "bg-primary text-primary-foreground" : "hover:bg-background"}`}
           >
-            🏠 داخل المحل
+            📒 على الحساب
           </button>
         </div>
-        {orderType === "dinein" && (
-          <div className="flex flex-wrap gap-1.5">
-            {tables.map((n) => (
-              <button
-                key={n}
-                onClick={() => setTableNo(n)}
-                className={`min-w-9 whitespace-nowrap rounded-lg border px-2 py-1.5 text-sm font-bold transition ${
-                  tableNo === n ? "border-primary bg-primary text-primary-foreground" : "border-border hover:bg-secondary"
-                }`}
-              >
-                {n}
-              </button>
-            ))}
-          </div>
+        {onCredit && (
+          <>
+            {/* a datalist, not free text alone: the ledger groups on the NAME, so
+                one typo opens a second account for the same customer. */}
+            <input
+              list="pz-debtors"
+              value={debtName}
+              onChange={(e) => setDebtName(e.target.value)}
+              placeholder="اسم العميل في سجل الديون"
+              maxLength={80}
+              className="w-full rounded-lg border border-input bg-background px-3 py-2 text-sm outline-none focus:ring-2 focus:ring-ring"
+            />
+            <datalist id="pz-debtors">
+              {debtors.map((n) => (
+                <option key={n} value={n} />
+              ))}
+            </datalist>
+            <p className="text-xs text-muted-foreground">
+              لن تُفتح القاصة — يُسجّل المبلغ دَيناً على العميل في «سجل الديون».
+            </p>
+          </>
         )}
-
-        <div className="grid grid-cols-2 gap-1.5 rounded-xl bg-secondary/60 p-1.5">
-          <button
-            onClick={() => setPayMethod("cash")}
-            className={`rounded-lg px-3 py-2 text-sm font-semibold transition ${payMethod === "cash" ? "bg-primary text-primary-foreground" : "hover:bg-background"}`}
-          >
-            💵 نقدي
-          </button>
-          <button
-            onClick={() => setPayMethod("card")}
-            className={`rounded-lg px-3 py-2 text-sm font-semibold transition ${payMethod === "card" ? "bg-primary text-primary-foreground" : "hover:bg-background"}`}
-          >
-            💳 كي كارد
-          </button>
-        </div>
         <button
           onClick={checkout}
           disabled={busy || lines.length === 0}
           className="w-full rounded-xl bg-primary px-4 py-3 font-bold text-primary-foreground transition hover:opacity-90 disabled:opacity-50"
         >
-          {busy ? "جارٍ التنفيذ…" : payMethod === "cash" ? "دفع نقدي وإصدار الطلب" : "دفع كي كارد وإصدار الطلب"}
+          {busy ? "جارٍ التنفيذ…" : onCredit ? "تسجيل على الحساب وإصدار الطلب" : "دفع وإصدار الطلب"}
         </button>
       </aside>
 
@@ -691,7 +691,7 @@ export function CashierClient({ menu, tables }: { menu: MenuCategoryView[]; tabl
             <div className="mx-auto mb-3 flex size-14 items-center justify-center rounded-full bg-primary/10 text-primary">
               <Check className="size-8" />
             </div>
-            <h3 className="text-xl font-bold">تم الدفع</h3>
+            <h3 className="text-xl font-bold">{success.credit ? "سُجّل على الحساب" : "تم الدفع"}</h3>
             <p className="mt-1 text-muted-foreground">رقم الطلب</p>
             <p className="my-2 text-4xl font-extrabold text-primary">{success.orderNumber}</p>
             {success.awarded > 0 && <p className="text-sm text-muted-foreground">أُضيفت {success.awarded} نقطة ولاء.</p>}

@@ -39,6 +39,9 @@ export type OfflineSale = {
   extraNote: string | null;
   table: string | null;
   note: string | null;
+  /** Whose tab this sale goes on in «سجل الديون», or null for a settled sale.
+   *  Optional so sales queued by an older build still parse. */
+  debtor?: string | null;
   /** what the printed receipt said, so a later audit can compare */
   total: number;
   /** attempts so far — surfaced to staff, never used to drop a sale */

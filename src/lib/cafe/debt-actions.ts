@@ -45,6 +45,60 @@ export async function addDebtEntry(input: {
   return { ok: true as const };
 }
 
+/** Book one sale on a customer's tab — at most once, no matter how often it is
+ *  called for the same order.
+ *
+ *  The till may retry a sale after it stopped waiting, and an attempt can die
+ *  between paying the order and writing the debit. So the caller cannot decide
+ *  whether to write: it asks for the debit to EXIST, and the key is the order
+ *  itself — its printed code plus its business day. `orderCode` is a bijection
+ *  over one day's sequences, so that pair names exactly one order.
+ *
+ *  business_day is set from the ORDER, not from now(): a sale rung before
+ *  midnight and synced after it must land on the day it was sold, same as the
+ *  order does.
+ *
+ *  ponytail: select-then-insert, so two retries of the same order landing in the
+ *  same instant could still both insert. Closing it needs a unique index on
+ *  (customer_name, business_day, note) — DDL on the live database, not done here.
+ */
+export async function ensureOrderDebit(input: {
+  customer_name: string;
+  amount: number;
+  orderCode: string;
+  businessDay: string;
+}): Promise<{ ok: true } | { ok: false; error: string }> {
+  await requireStaff();
+  const name = input.customer_name.trim();
+  const amount = Math.max(0, Math.round(input.amount || 0));
+  if (!name) return { ok: false, error: "اسم العميل مفقود." };
+  // A fully discounted sale owes nothing — and the ledger rejects a zero amount.
+  if (amount <= 0) return { ok: true };
+  const note = `طلب ${input.orderCode}`;
+  const svc = createSupabaseServiceClient();
+  const { data: existing, error: readErr } = await svc
+    .from("debt_entries")
+    .select("id")
+    .eq("customer_name", name)
+    .eq("kind", "debit")
+    .eq("note", note)
+    .eq("business_day", input.businessDay)
+    .limit(1);
+  if (readErr) return { ok: false, error: readErr.message };
+  if (existing?.length) return { ok: true };
+  const { error } = await svc.from("debt_entries").insert({
+    customer_name: name,
+    kind: "debit",
+    amount,
+    note,
+    business_day: input.businessDay,
+  });
+  if (error) return { ok: false, error: error.message };
+  revalidatePath("/debts");
+  revalidatePath("/dashboard");
+  return { ok: true };
+}
+
 /** All debtors with running balances, biggest owed first. */
 export async function listDebtors(): Promise<Debtor[]> {
   await requireStaff();

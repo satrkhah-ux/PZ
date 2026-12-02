@@ -1,12 +1,13 @@
 import { getPublicMenu } from "@/lib/cafe/menu-data";
-import { getActiveTableNames } from "@/lib/cafe/table-actions";
-import { DEFAULT_TABLES } from "@/lib/cafe/tables";
+import { listDebtors } from "@/lib/cafe/debt-actions";
 import { CashierClient } from "@/components/cafe/CashierClient";
 
 export const dynamic = "force-dynamic";
 
 export default async function CashierPage() {
-  // demo mode (no session) throws in getActiveTableNames → fall back to defaults so dine-in still works
-  const [menu, tables] = await Promise.all([getPublicMenu(), getActiveTableNames().catch(() => DEFAULT_TABLES)]);
-  return <CashierClient menu={menu} tables={tables} />;
+  // The names already in the ledger, so booking a sale on a tab picks an
+  // existing customer instead of spelling a second account into being.
+  // demo mode (no session) throws → an empty list, the field still accepts a new name.
+  const [menu, debtors] = await Promise.all([getPublicMenu(), listDebtors().catch(() => [])]);
+  return <CashierClient menu={menu} debtors={debtors.map((d) => d.customer_name)} />;
 }
