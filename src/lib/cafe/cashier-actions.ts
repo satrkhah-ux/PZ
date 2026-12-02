@@ -169,7 +169,11 @@ export async function cashierCheckout(input: {
     const deb = await ensureOrderDebit({ customer_name: debtor, amount: paid.total, orderCode: code, businessDay: day });
     // The order IS paid and the receipt must print, so this is a warning, not a
     // failure: a second press would mint a new uid and book a second sale.
-    if (!deb.ok) warning = `الطلب ${code} مُسجّل، لكن تعذّر تسجيل الدَّين (${deb.error}). أضفه يدوياً من «سجل الديون»: ${debtor} — ${paid.total}.`;
+    // Deliberately NOT «أضفه يدوياً»: the till retries this automatically, and a
+    // cashier who also adds it by hand writes a second debit under a different
+    // note that the retry cannot recognise — the customer would owe it twice.
+    // State the fact; the till decides what to ask for.
+    if (!deb.ok) warning = `تعذّر تسجيل دَين ${debtor} بمبلغ ${paid.total} على الطلب ${code} (${deb.error}).`;
   }
 
   revalidatePath("/cashier");

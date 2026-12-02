@@ -86,7 +86,7 @@ export function CashierClient({ menu, debtors }: { menu: MenuCategoryView[]; deb
   const [queued, setQueued] = useState(0);
   const [syncing, setSyncing] = useState(false);
   const [lostSale, setLostSale] = useState(false);
-  const [success, setSuccess] = useState<{ orderNumber: string; awarded: number; credit: boolean; warning?: string } | null>(null);
+  const [success, setSuccess] = useState<{ orderNumber: string; awarded: number; credit: boolean; warning?: string; debtPending?: boolean } | null>(null);
   // A counter sale is either settled now — the drawer opens — or booked on a
   // customer's tab in «سجل الديون». The خارجي/داخل المحل and نقدي/كي كارد
   // toggles are gone: every till sale is takeaway, and the drawer opens unless
@@ -367,8 +367,9 @@ export function CashierClient({ menu, debtors }: { menu: MenuCategoryView[]; deb
       //   2. hold the sale so the debit is retried. Same uid, so the replay
       //      recognises the order as already placed and paid and only writes
       //      the missing debit — it cannot book a second sale.
+      let debtWarning: string | undefined;
+      let debtPending = false;
       if (res.warning) {
-        setErr(res.warning);
         const held = queueSale({
           uid,
           localNo: 0,
@@ -386,8 +387,21 @@ export function CashierClient({ menu, debtors }: { menu: MenuCategoryView[]; deb
         } satisfies OfflineSale);
         setLostSale(!held);
         setQueued(pendingSales().length);
+        debtPending = held;
+        // Exactly one instruction, and never both: a manual entry on top of a
+        // successful retry charges the customer twice.
+        debtWarning = held
+          ? `${res.warning} سُيُسجّل تلقائياً — لا تُضفه يدوياً.`
+          : `${res.warning} لم يُحفظ على الجهاز أيضاً — أضفه يدوياً من «سجل الديون»: ${debtor} — ${total}.`;
+        setErr(debtWarning);
       }
-      setSuccess({ orderNumber: res.orderNumber, awarded: res.awarded, credit: onCredit && !res.warning, warning: res.warning });
+      setSuccess({
+        orderNumber: res.orderNumber,
+        awarded: res.awarded,
+        credit: onCredit && !res.warning,
+        warning: debtWarning,
+        debtPending,
+      });
       dispatch({ type: "clear" });
       setCustomer(null);
       setDiscount(0);
@@ -730,7 +744,13 @@ export function CashierClient({ menu, debtors }: { menu: MenuCategoryView[]; deb
               <Check className="size-8" />
             </div>
             <h3 className="text-xl font-bold">
-              {success.warning ? "لم يُسجّل الدَّين" : success.credit ? "سُجّل على الحساب" : "تم الدفع"}
+              {success.warning
+                ? success.debtPending
+                  ? "الدَّين بانتظار التسجيل"
+                  : "لم يُسجّل الدَّين"
+                : success.credit
+                  ? "سُجّل على الحساب"
+                  : "تم الدفع"}
             </h3>
             {/* the one case the cashier must act on — so it goes ON the overlay,
                 not in the sidebar underneath it */}
