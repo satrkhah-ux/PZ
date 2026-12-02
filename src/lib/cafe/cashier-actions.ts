@@ -8,7 +8,6 @@ import { requireStaff } from "./auth";
 import { ensureOrderDebit } from "./debt-actions";
 import { loyaltyConfig } from "./config";
 import { orderCode } from "./order-code";
-import { businessDay } from "./time";
 import { earnPoints } from "./points";
 import type { OrderLineInput } from "./order-actions";
 
@@ -75,16 +74,25 @@ async function payOrder(
   customerId: string | null,
   extra = 0,
   extraNote: string | null = null,
-): Promise<{ ok: true; total: number; awarded: number } | { ok: false; error: string }> {
-  const { data: ord } = await supabase.from("orders").select("subtotal, customer_id").eq("id", orderId).maybeSingle();
-  const subtotal = ord?.subtotal ?? 0;
+): Promise<{ ok: true; total: number; awarded: number; businessDay: string } | { ok: false; error: string }> {
+  const { data: ord, error: readErr } = await supabase
+    .from("orders")
+    .select("subtotal, customer_id, business_day")
+    .eq("id", orderId)
+    .maybeSingle();
+  // A read that failed used to fall through as subtotal 0, and mark_order_paid
+  // does not check the figure — so an unreachable order was booked as paid for
+  // nothing. Worse now that the debt ledger asks this function what is owed:
+  // «لم أستطع قراءة الطلب» would become «لا شيء عليه». Fail instead; the caller retries.
+  if (readErr || !ord) return { ok: false, error: readErr?.message ?? "تعذّر قراءة الطلب." };
+  const subtotal = ord.subtotal ?? 0;
   const disc = Math.max(0, Math.round(discount));
   const ext = Math.max(0, Math.round(extra));
   const net = Math.max(0, subtotal - disc + ext);
   const cfg = loyaltyConfig();
   // award points to whoever the order belongs to — the customer attached at the
   // counter OR the one the self-order already carries (phone entered on the menu)
-  const beneficiary = customerId ?? ord?.customer_id ?? null;
+  const beneficiary = customerId ?? ord.customer_id ?? null;
   const award = beneficiary ? earnPoints(net, cfg.pointsPerIqd) : 0;
   const { error } = await supabase.rpc("mark_order_paid", {
     p_order: orderId,
@@ -95,7 +103,7 @@ async function payOrder(
     p_extra_note: extraNote?.trim() || null,
   });
   if (error) return { ok: false, error: error.message };
-  return { ok: true, total: net, awarded: award };
+  return { ok: true, total: net, awarded: award, businessDay: ord.business_day };
 }
 
 export type CheckoutResult =
@@ -142,7 +150,13 @@ export async function cashierCheckout(input: {
   const paid = await payOrder(supabase, placed[0].order_id, input.discount ?? 0, input.customerId ?? null, input.extra ?? 0, input.extraNote ?? null);
   if (!paid.ok) return paid;
 
-  const day = businessDay();
+  // The order's OWN business day, not this process's clock. place_order_idem
+  // stamps it in Postgres; reading it back is what keeps the printed code and
+  // the ledger key identical to what a later replay computes. Without it, a
+  // sale whose insert lands at 23:59:59 and whose payment returns at 00:00:01
+  // prints a code for the wrong day and writes a debit the replay cannot
+  // recognise — so the customer is charged for it twice.
+  const day = paid.businessDay;
   const code = orderCode(placed[0].order_seq, day);
   // The debit is written HERE, not by the till, so a request that lands after
   // the till stopped waiting still books the debt with its own order. Safe to
@@ -236,23 +250,29 @@ export async function syncOfflineSale(sale: {
 
   // Which day the order actually belongs to — a sale synced after midnight still
   // belongs to the shift that rang it, and its code is derived from that day.
-  const { data: ord } = await supabase
+  const { data: ord, error: ordErr } = await supabase
     .from("orders")
     .select("business_day, status, subtotal, discount, extra")
     .eq("id", row.order_id)
     .maybeSingle();
-  const day = ord?.business_day ?? businessDay();
+  // Without this row we cannot tell whether the order is already paid, which
+  // day it belongs to, or how much is owed — and every wrong guess costs
+  // money: the sale gets dropped unpaid, or booked on the wrong day, or its
+  // debt silently valued at zero. The till keeps the sale, so say so and let
+  // the next flush retry.
+  if (ordErr || !ord) return { ok: false, error: ordErr?.message ?? "تعذّر قراءة الطلب — المبيعة ما زالت محفوظة." };
+  const day = ord.business_day;
   const code = orderCode(row.order_seq, day);
   const debtor = sale.debtor?.trim();
 
   // `already` means an earlier attempt created it. It may still be unpaid if
   // that attempt died between the two steps, so settle it rather than assume.
-  if (row.already && ord?.status !== "pending") {
+  if (row.already && ord.status !== "pending") {
     // An earlier attempt may have paid the order and died before writing the
     // debit. The till drops the sale on this ok, so the debt has to be made
     // certain BEFORE that — from the order's own recorded figures.
     if (debtor) {
-      const booked = Math.max(0, (ord?.subtotal ?? 0) - (ord?.discount ?? 0) + (ord?.extra ?? 0));
+      const booked = Math.max(0, ord.subtotal - ord.discount + ord.extra);
       const deb = await ensureOrderDebit({ customer_name: debtor, amount: booked, orderCode: code, businessDay: day });
       if (!deb.ok) return { ok: false, error: deb.error }; // stays queued, retries
     }
