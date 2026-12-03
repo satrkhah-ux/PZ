@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { createSupabaseBrowserClient } from "@/lib/supabase/client";
 import { useCafeUI } from "@/components/CafeUIProvider";
 import { PizzaraMark } from "@/components/cafe/Logo";
+import { signInMessage } from "@/lib/auth/sign-in-error";
 
 export function SignInForm({ redirectTo, rejected = false }: { redirectTo: string; rejected?: boolean }) {
   const { t } = useCafeUI();
@@ -59,12 +60,14 @@ export function SignInForm({ redirectTo, rejected = false }: { redirectTo: strin
       const supabase = createSupabaseBrowserClient();
       const { error: signInError } = await supabase.auth.signInWithPassword({ email, password: realPassword });
       if (signInError) {
-        setError(t("auth.error"));
+        // One sentence for every possible failure is what turned a forgotten
+        // password into two days of looking for a broken server. Say which.
+        setError(signInMessage(signInError, password.length));
         return;
       }
       router.replace(redirectTo);
-    } catch {
-      setError(t("auth.error"));
+    } catch (e) {
+      setError(signInMessage(e as Error, password.length));
     } finally {
       setLoading(false);
     }
@@ -114,7 +117,9 @@ export function SignInForm({ redirectTo, rejected = false }: { redirectTo: strin
         />
       </label>
 
-      {error && <p className="text-sm text-destructive">{error}</p>}
+      {error && (
+        <p className="rounded-lg bg-destructive/10 px-3 py-2 text-sm leading-relaxed text-destructive">{error}</p>
+      )}
 
       <button
         type="submit"
