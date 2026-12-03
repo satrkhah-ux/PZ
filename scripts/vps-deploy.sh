@@ -1,50 +1,78 @@
 #!/usr/bin/env bash
 # بيزارا — rebuild and swap WITHOUT dropping the till.
 #
-# The old script did `docker rm -f` and then `docker run`, so every deploy left
-# a few seconds where Traefik had nothing to route to and the cafe got a 503.
-# Mid-service that can land in the middle of a sale.
+# The new container is started and proven to answer BEFORE the old one is
+# removed, so there is always a container serving. A broken build therefore
+# cannot take the cafe down: if the new one does not come up, the old one is
+# left running and the deploy fails loudly.
 #
-# Now the new container is started and proven to answer BEFORE the old one is
-# removed, so there is always a container serving. It also means a broken build
-# can no longer take the cafe down: if the new one does not come up, the old
-# one is left running and the deploy fails loudly.
+# This file is the record of what runs on the server. The LIVE copy is kept at
+# $HOME/apps/pizzara/deploy.sh — OUTSIDE the clone — because the deploy does
+# `git reset --hard`, which would wipe a script kept inside it. Change both.
 set -euo pipefail
 
-cd "$HOME/apps/pizzara/repo"
+BASE="$HOME/apps/pizzara"
+cd "$BASE/repo"
+
+# The hostname is read, not written here. It used to be a literal, and when the
+# server's address changed the cafe's URL died with it while the app itself was
+# fine — sslip.io puts the server's IP inside the hostname, so the two cannot
+# drift apart. A host in a file is one line to change, with no rebuild.
+H=$(cat "$BASE/.host")
+[ -n "$H" ] || { echo "$(date -Is) no hostname in $BASE/.host"; exit 1; }
+
 git fetch --quiet origin main
 OLD=$(git rev-parse --short HEAD)
 NEW=$(git rev-parse --short origin/main)
-[ "$OLD" = "$NEW" ] && exit 0
-git reset --quiet --hard origin/main
 
-SUPA=$(grep "^NEXT_PUBLIC_SUPABASE_URL=" "$HOME/apps/pizzara/.env" | cut -d= -f2-)
-echo "$(date -Is) building $OLD -> $NEW"
+# Up to date is only a reason to stop if something is actually serving. On a
+# fresh server the clone already equals origin/main and no container exists, so
+# the plain `[ "$OLD" = "$NEW" ] && exit 0` made the FIRST deploy a no-op.
+if [ "$OLD" = "$NEW" ] && { docker container inspect pizzara >/dev/null 2>&1 || docker container inspect pizzara-b >/dev/null 2>&1; }; then
+  exit 0
+fi
+git reset --quiet --hard origin/main
+NEW=$(git rev-parse --short HEAD)
+
+SUPA=$(grep "^NEXT_PUBLIC_SUPABASE_URL=" "$BASE/.env" | cut -d= -f2-)
+# Public, and already in the HTML of every page ever served — baked into the
+# bundle so the browser still has it if the layout's runtime <script> ever
+# fails to arrive. Without that fallback the till dies on "Missing Supabase
+# env vars" and nobody can even sign in.
+SUPAKEY=$(grep "^NEXT_PUBLIC_SUPABASE_ANON_KEY=" "$BASE/.env" | cut -d= -f2-)
+[ -n "$SUPA" ] && [ -n "$SUPAKEY" ] || { echo "$(date -Is) refusing to build: NEXT_PUBLIC_* missing from $BASE/.env"; exit 1; }
+echo "$(date -Is) building $OLD -> $NEW for $H"
 docker build -q --build-arg COMMIT_REF="$NEW" --build-arg NEXT_PUBLIC_SUPABASE_URL="$SUPA" \
+  --build-arg NEXT_PUBLIC_SUPABASE_ANON_KEY="$SUPAKEY" \
   -t "pizzara:$NEW" -t pizzara:latest . >/dev/null
 
-H="pizzara.187.124.112.104.sslip.io"
 PROBE="pizzara-probe"
-# Two fixed names, alternating. The previous version renamed the new container
+# Two fixed names, alternating. An earlier version renamed the new container
 # into place, and that rename is a Docker event Traefik reads as "gone, then
 # back" — one request failed at exactly that moment in testing. Alternating
 # means the live container is never renamed, only started and stopped.
-if docker inspect pizzara >/dev/null 2>&1; then LIVE="pizzara"; STAGING="pizzara-b"; else LIVE="pizzara-b"; STAGING="pizzara"; fi
+#
+# `docker inspect` matches IMAGES as well as containers, and `pizzara:latest`
+# exists the moment the build above finishes — so the plain form always said
+# "pizzara is live", picked pizzara-b as staging, and then removed the container
+# that was actually serving. Ask specifically about a CONTAINER.
+if docker container inspect pizzara >/dev/null 2>&1; then LIVE="pizzara"; STAGING="pizzara-b"; else LIVE="pizzara-b"; STAGING="pizzara"; fi
 docker rm -f "$STAGING" "$PROBE" >/dev/null 2>&1 || true
 echo "$(date -Is) live=$LIVE -> staging=$STAGING"
 
 # Prove the image serves BEFORE it is reachable from the street. Started with
 # traefik.enable=false, so a broken build is discovered by us and never by a
 # customer; labels cannot be added to a running container, hence the two steps.
-docker run -d --name "$PROBE" --network coolify --label traefik.enable=false   --env-file "$HOME/apps/pizzara/.env" "pizzara:$NEW" >/dev/null
+docker run -d --name "$PROBE" --network coolify --label traefik.enable=false \
+  --env-file "$BASE/.env" "pizzara:$NEW" >/dev/null
 PROBE_OK=""
-for _ in $(seq 1 40); do
+for _ in $(seq 1 60); do
   if docker exec "$PROBE" wget -qO- -T 2 http://127.0.0.1:3000/menu >/dev/null 2>&1; then PROBE_OK=1; break; fi
   sleep 1
 done
 if [ -z "$PROBE_OK" ]; then
   echo "$(date -Is) NEW BUILD DID NOT ANSWER — keeping $OLD live, nothing was exposed"
-  docker logs --tail 20 "$PROBE" 2>&1 | sed "s/^/    /"
+  docker logs --tail 30 "$PROBE" 2>&1 | sed "s/^/    /"
   docker rm -f "$PROBE" >/dev/null 2>&1 || true
   git reset --quiet --hard "$OLD"
   exit 1
@@ -54,7 +82,7 @@ docker rm -f "$PROBE" >/dev/null 2>&1 || true
 # Same labels as the live one: while both run, Traefik simply has two servers
 # for one service, which is exactly the overlap we want.
 docker run -d --name "$STAGING" --restart unless-stopped --network coolify \
-  --env-file "$HOME/apps/pizzara/.env" \
+  --env-file "$BASE/.env" \
   --label traefik.enable=true --label traefik.docker.network=coolify \
   --label "traefik.http.routers.pizzara-http.entryPoints=http" \
   --label "traefik.http.routers.pizzara-http.rule=Host(\`$H\`)" \
@@ -71,20 +99,21 @@ docker run -d --name "$STAGING" --restart unless-stopped --network coolify \
 
 # Already proven above; this only waits for THIS container to boot.
 UP=""
-for _ in $(seq 1 30); do
+for _ in $(seq 1 40); do
   if docker exec "$STAGING" wget -qO- -T 2 http://127.0.0.1:3000/menu >/dev/null 2>&1; then UP=1; break; fi
   sleep 1
 done
 if [ -z "$UP" ]; then
-  echo "$(date -Is) NEW BUILD DID NOT ANSWER — keeping $OLD live"
-  docker logs --tail 20 "$STAGING" 2>&1 | sed "s/^/    /"
+  echo "$(date -Is) NEW CONTAINER DID NOT ANSWER — keeping $OLD live"
+  docker logs --tail 30 "$STAGING" 2>&1 | sed "s/^/    /"
   docker rm -f "$STAGING" >/dev/null 2>&1 || true
   git reset --quiet --hard "$OLD"
   exit 1
 fi
 
-# The new one is already taking traffic, so removing the old leaves no gap —
-# and there is no rename to make Traefik blink.
-docker rm -f "$LIVE" >/dev/null 2>&1 || true
+# The new one is already taking traffic, so removing the old leaves no gap — and
+# there is no rename to make Traefik blink. The guard matters on a first deploy,
+# where LIVE and STAGING can name the same container we have just started.
+[ "$LIVE" != "$STAGING" ] && docker rm -f "$LIVE" >/dev/null 2>&1 || true
 docker image prune -f >/dev/null 2>&1 || true
-echo "$(date -Is) deployed $NEW"
+echo "$(date -Is) deployed $NEW on $H"
